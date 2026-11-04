@@ -249,11 +249,12 @@ async function jevSystemOne(state, instructions) {
         signal: AbortSignal.timeout(30 * 60 * 1000)
       });
 
+      const res = await response.json();
+
       if (!response.ok) {
-        throw new Error(`JEV request failed: ${response.status} ${response.statusText}`);
+        throw new Error(`JEV request failed: ${response.status} ${response.statusText} - ${res.error?.message || 'Unknown error'}`);
       }
 
-      const res = await response.json();
       const answer = res.answers?.is_urgent?.noul;
       if (answer === undefined || answer === null) {
         throw new Error(`JEV model ${model} returned no answer`);
