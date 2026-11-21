@@ -46,7 +46,7 @@ const NINEROUTER_ENDPOINT = 'http://192.168.31.220:20128/v1';
 const EMOTES_ENDPOINT = 'https://mergechat.pwisetthon.com/emotes';
 const STATUS_ENDPOINT = 'https://localpost.teamquadb.in.th/twitchstatus';
 const JEV_ENDPOINT = 'http://192.168.31.220:20128/v1/systemone';
-const JEV_MODELS = (process.env.JEV_MODELS || 'oc/jev-1.13-free,ocz/jev-1.13-free,openrouter/baseten/mammoth-1:free,openrouter/baseten/elephant-1:free,ollama-local/clef-flash')
+const JEV_MODELS = (process.env.JEV_MODELS || 'oc/jev-1.13-free,ocz/jev-1.13-free,openrouter/perplexity/pplx-decider-flash-v1.3:free,openrouter/perplexity/pplx-decider-v1.3:free,openrouter/respan/span-01-lite:free')
   .split(',')
   .map((model) => model.trim())
   .filter(Boolean);
