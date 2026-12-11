@@ -53,7 +53,111 @@ const JEV_MODELS = (process.env.JEV_MODELS || 'oc/jev-1.13-free,openrouter/perpl
 const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || 'gp762nuuoqcoxypju8c569th9wz7q5';
 const followerCache = new Map();
 const FOLLOWER_CACHE_TTL = 5 * 60 * 1000;
+const FOLLOWER_AUTH_RETRY_MS = 10 * 60 * 1000;
+let followerCheckRetryAt = 0;
 let emoteNames = new Set();
+
+// ---------------------------------------------------------------------------
+// Twitch Helix auth.
+//
+// `.env` stores the token in tmi.js format ("oauth:xxxx"), but Helix expects
+// the bare token in the Authorization header. Sending "Bearer oauth:xxxx"
+// answers 401 Unauthorized. Normalize the token once and use it everywhere.
+// ---------------------------------------------------------------------------
+function normalizeTwitchToken(value) {
+  return String(value || '').trim().replace(/^oauth:/, '');
+}
+
+let twitchToken = normalizeTwitchToken(process.env.TWITCH_OAUTH_TOKEN);
+let botUserId = null;
+
+// Returns false when the new token is empty, so a failed refresh never
+// replaces a working token with undefined/"undefined".
+function setTwitchToken(value) {
+  const token = normalizeTwitchToken(value);
+  if (!token) {
+    return false;
+  }
+  twitchToken = token;
+  return true;
+}
+
+function helixFetch(url, options = {}) {
+  return fetch(url, {
+    ...options,
+    headers: {
+      'Client-ID': TWITCH_CLIENT_ID,
+      'Authorization': `Bearer ${twitchToken}`,
+      ...(options.headers || {}),
+    },
+  });
+}
+
+async function getBotUserId() {
+  if (botUserId) {
+    return botUserId;
+  }
+
+  if (!process.env.TWITCH_USERNAME) {
+    return null;
+  }
+
+  const params = new URLSearchParams({ login: process.env.TWITCH_USERNAME });
+  const response = await helixFetch(`https://api.twitch.tv/helix/users?${params}`);
+  if (!response.ok) {
+    throw new Error(`Bot user lookup failed: ${response.status} ${response.statusText}`);
+  }
+
+  const result = await response.json();
+  botUserId = result.data?.[0]?.id || null;
+  return botUserId;
+}
+
+// Deletes one chat message via Helix.
+//
+// moderator_id must be the ID of the user whose token performs the delete
+// (the bot), not a hardcoded ID. A wrong moderator_id or a missing
+// moderator:manage:chat_messages scope answers 401 Unauthorized.
+async function deleteChatMessage(channel, tags) {
+  if (!twitchToken) {
+    console.error('Cannot delete message: no Twitch OAuth token configured.');
+    return false;
+  }
+
+  let moderatorId = tags['room-id'];
+  try {
+    moderatorId = (await getBotUserId()) || moderatorId;
+  } catch (error) {
+    console.error(`Could not resolve bot user ID, falling back to broadcaster ID: ${error.message}`);
+  }
+
+  const params = new URLSearchParams({
+    broadcaster_id: tags['room-id'],
+    moderator_id: moderatorId,
+    message_id: tags.id,
+  });
+
+  try {
+    const response = await helixFetch(`https://api.twitch.tv/helix/moderation/chat?${params}`, { method: 'DELETE' });
+    if (response.ok) {
+      console.log(`Deleted message from ${tags.username} in ${channel}`);
+      return true;
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      console.error(
+        `Failed to delete message in ${channel}: ${response.status} ${response.statusText}. ` +
+        'Token needs the moderator:manage:chat_messages scope and the bot must be a moderator in that channel.'
+      );
+    } else {
+      console.error(`Failed to delete message in ${channel}: ${response.status} ${response.statusText}`);
+    }
+  } catch (error) {
+    console.error(`Error deleting message: ${error}`);
+  }
+
+  return false;
+}
 
 async function loadEmotes() {
   try {
@@ -155,12 +259,7 @@ function messageContainsEmote(message) {
 
 async function getTwitchUserId(login) {
   const params = new URLSearchParams({ login });
-  const response = await fetch(`https://api.twitch.tv/helix/users?${params}`, {
-    headers: {
-      'Client-ID': TWITCH_CLIENT_ID,
-      'Authorization': 'Bearer ' + process.env.TWITCH_OAUTH_TOKEN.replace('oauth:', ''),
-    },
-  });
+  const response = await helixFetch(`https://api.twitch.tv/helix/users?${params}`);
 
   if (!response.ok) {
     throw new Error(`User lookup failed: ${response.status} ${response.statusText}`);
@@ -173,7 +272,13 @@ async function getTwitchUserId(login) {
 async function userFollowsChannel(tags) {
   const broadcasterId = tags['room-id'];
   const userId = tags['user-id'];
-  if (!broadcasterId || !userId || !process.env.TWITCH_OAUTH_TOKEN) {
+  if (!broadcasterId || !userId || !twitchToken) {
+    return false;
+  }
+
+  // A 401/403 here means the token scope is wrong. Retry every 10 minutes
+  // instead of hitting Twitch (and logging) on every chat message.
+  if (Date.now() < followerCheckRetryAt) {
     return false;
   }
 
@@ -188,17 +293,30 @@ async function userFollowsChannel(tags) {
     user_id: userId,
   });
 
+  // The followers endpoint wants moderator_id when the token belongs to a
+  // moderator instead of the broadcaster.
   try {
-    const response = await fetch(`https://api.twitch.tv/helix/channels/followers?${params}`, {
-      headers: {
-        'Client-ID': TWITCH_CLIENT_ID,
-        'Authorization': 'Bearer ' + process.env.TWITCH_OAUTH_TOKEN.replace('oauth:', ''),
-      },
-    });
+    const moderatorId = await getBotUserId();
+    if (moderatorId) {
+      params.set('moderator_id', moderatorId);
+    }
+  } catch (error) {
+    console.error(`Could not resolve moderator ID for follower check: ${error.message}`);
+  }
+
+  try {
+    const response = await helixFetch(`https://api.twitch.tv/helix/channels/followers?${params}`);
 
     if (!response.ok) {
-      // throw new Error(`Follower request failed: ${response.status} ${response.statusText}`);
-      console.error(`Follower request failed: ${response.status} ${response.statusText}`);
+      if (response.status === 401 || response.status === 403) {
+        followerCheckRetryAt = Date.now() + FOLLOWER_AUTH_RETRY_MS;
+        console.error(
+          `Follower request failed: ${response.status} ${response.statusText}. ` +
+          'Token needs the moderator:read:followers scope; pausing follower checks for 10 minutes.'
+        );
+      } else {
+        console.error(`Follower request failed: ${response.status} ${response.statusText}`);
+      }
       return false;
     }
 
@@ -276,11 +394,25 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
 (async () => {
   await loadEmotes();
 
-  const twitchrefresh = await fetch('https://twitchtokengenerator.com/api/refresh/' + process.env.TWITCH_OAUTH_REFRESH);
-  const twitchdata = await twitchrefresh.json();
-  process.env.TWITCH_OAUTH_TOKEN = twitchdata.token ?? twitchdata.access_token;
-  console.log('Refreshed Twitch OAuth Token');
-  console.log('Twitch OAuth Token:', process.env.TWITCH_OAUTH_TOKEN);
+  try {
+    const twitchrefresh = await fetch('https://twitchtokengenerator.com/api/refresh/' + process.env.TWITCH_OAUTH_REFRESH);
+    if (!twitchrefresh.ok) {
+      throw new Error(`Token refresh failed: ${twitchrefresh.status} ${twitchrefresh.statusText}`);
+    }
+
+    const twitchdata = await twitchrefresh.json();
+    if (setTwitchToken(twitchdata.token ?? twitchdata.access_token)) {
+      console.log('Refreshed Twitch OAuth token');
+    } else {
+      console.error('Token refresh returned no token, keeping the token from .env');
+    }
+  } catch (error) {
+    console.error(`${error.message} - keeping the token from .env`);
+  }
+
+  if (!twitchToken) {
+    console.error('No Twitch OAuth token available. Set TWITCH_OAUTH_TOKEN or TWITCH_OAUTH_REFRESH in .env');
+  }
 
   // Configuration for the Twitch bot
   const config = {
@@ -293,7 +425,8 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
     },
     identity: {
       username: process.env.TWITCH_USERNAME,
-      password: process.env.TWITCH_OAUTH_TOKEN,
+      // tmi.js needs the "oauth:" prefix, Helix must not have it.
+      password: 'oauth:' + twitchToken,
     },
     channels: process.env.TWITCH_CHANNELS ? process.env.TWITCH_CHANNELS.split(',') : [],
   };
@@ -459,24 +592,7 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
                 //remove scam message
                 client.reply(channel, 'ข้อความนี้เป็นข้อความสแปม', tags.id);
                 // client.timeout(channel, tags.username, 1, 'Scam message detected').catch((err) => console.error(err));
-                let removeapioptions = {
-                  method: 'DELETE',
-                  headers: {
-                    'Client-ID': TWITCH_CLIENT_ID,
-                    'Authorization': 'Bearer ' + process.env.TWITCH_OAUTH_TOKEN
-                  }
-                };
-
-                try {
-                  const deleteResponse = await fetch(`https://api.twitch.tv/helix/moderation/chat?broadcaster_id=${tags['room-id']}&moderator_id=1414739525&message_id=${tags.id}`, removeapioptions);
-                  if (deleteResponse.ok) {
-                    console.log(`Deleted message from ${tags.username} for scam content.`);
-                  } else {
-                    console.error(`Failed to delete message: ${deleteResponse.statusText}`);
-                  }
-                } catch (error) {
-                  console.error(`Error deleting message: ${error}`);
-                }
+                await deleteChatMessage(channel, tags);
               } else {
                 client.reply(channel, 'ข้อความนี้ไม่ใช่ข้อความสแปม', tags.id);
               }
@@ -530,24 +646,7 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
                 //remove scam message
                 client.reply(channel, 'ข้อความนี้เป็นข้อความสแปม', tags.id);
                 // client.timeout(channel, tags.username, 1, 'Scam message detected').catch((err) => console.error(err));
-                let removeapioptions = {
-                  method: 'DELETE',
-                  headers: {
-                    'Client-ID': TWITCH_CLIENT_ID,
-                    'Authorization': 'Bearer ' + process.env.TWITCH_OAUTH_TOKEN
-                  }
-                };
-
-                try {
-                  const deleteResponse = await fetch(`https://api.twitch.tv/helix/moderation/chat?broadcaster_id=${tags['room-id']}&moderator_id=1414739525&message_id=${tags.id}`, removeapioptions);
-                  if (deleteResponse.ok) {
-                    console.log(`Deleted message from ${tags.username} for scam content.`);
-                  } else {
-                    console.error(`Failed to delete message: ${deleteResponse.statusText}`);
-                  }
-                } catch (error) {
-                  console.error(`Error deleting message: ${error}`);
-                }
+                await deleteChatMessage(channel, tags);
               } else {
                 client.reply(channel, 'ข้อความนี้ไม่ใช่ข้อความสแปม', tags.id);
               }
@@ -610,24 +709,7 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
                 //remove scam message
                 client.reply(channel, 'ข้อความนี้เป็นข้อความสแปม', tags.id);
                 // client.timeout(channel, tags.username, 1, 'Scam message detected').catch((err) => console.error(err));
-                let removeapioptions = {
-                  method: 'DELETE',
-                  headers: {
-                    'Client-ID': TWITCH_CLIENT_ID,
-                    'Authorization': 'Bearer ' + process.env.TWITCH_OAUTH_TOKEN
-                  }
-                };
-
-                try {
-                  const deleteResponse = await fetch(`https://api.twitch.tv/helix/moderation/chat?broadcaster_id=${tags['room-id']}&moderator_id=1414739525&message_id=${tags.id}`, removeapioptions);
-                  if (deleteResponse.ok) {
-                    console.log(`Deleted message from ${tags.username} for scam content.`);
-                  } else {
-                    console.error(`Failed to delete message: ${deleteResponse.statusText}`);
-                  }
-                } catch (error) {
-                  console.error(`Error deleting message: ${error}`);
-                }
+                await deleteChatMessage(channel, tags);
               } else {
                 client.reply(channel, 'ข้อความนี้ไม่ใช่ข้อความสแปม', tags.id);
               }
@@ -636,25 +718,9 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
             console.error(error);
           }
         } else {
-          let removeapioptions = {
-            method: 'DELETE',
-            headers: {
-              'Client-ID': TWITCH_CLIENT_ID,
-              'Authorization': 'Bearer ' + process.env.TWITCH_OAUTH_TOKEN
-            }
-          };
-
           console.log(tags);
 
-          fetch(`https://api.twitch.tv/helix/moderation/chat?broadcaster_id=${tags['room-id']}&moderator_id=1414739525&message_id=${tags.id}`, removeapioptions)
-            .then(response => {
-              if (response.ok) {
-                console.log(`Deleted message from ${tags.username} for scam content.`);
-              } else {
-                console.error(`Failed to delete message: ${response.statusText}`);
-              }
-            })
-            .catch(error => console.error(`Error deleting message: ${error}`));
+          await deleteChatMessage(channel, tags);
         }
         break;
 
@@ -853,24 +919,7 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
             isQuestion = false;
             //remove scam message
             // client.timeout(channel, tags.username, 1, 'Scam message detected').catch((err) => console.error(err));
-            let removeapioptions = {
-              method: 'DELETE',
-              headers: {
-                'Client-ID': TWITCH_CLIENT_ID,
-                'Authorization': 'Bearer ' + process.env.TWITCH_OAUTH_TOKEN
-              }
-            };
-
-            try {
-              const deleteResponse = await fetch(`https://api.twitch.tv/helix/moderation/chat?broadcaster_id=${tags['room-id']}&moderator_id=1414739525&message_id=${tags.id}`, removeapioptions);
-              if (deleteResponse.ok) {
-                console.log(`Deleted message from ${tags.username} for scam content.`);
-              } else {
-                console.error(`Failed to delete message: ${deleteResponse.statusText}`);
-              }
-            } catch (error) {
-              console.error(`Error deleting message: ${error}`);
-            }
+            await deleteChatMessage(channel, tags);
           }
         } catch (error) {
           console.error(error);
