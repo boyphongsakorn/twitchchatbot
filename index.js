@@ -446,6 +446,50 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
 
   const knownBots = ['nightbot', 'streamelements', 'moobot', 'ba99bot', 'kofistreambot'];
 
+  // -------------------------------------------------------------------------
+  // Keyword auto-reply: Warframe / Forma / Omni Forma.
+  //
+  // These rules fire when a chatter mentions one of the keywords. "Omni
+  // Forma" is checked first so a single message does not trigger twice, and
+  // \b keeps "formation" or "warframes" inside a word from matching by
+  // accident. One reply per channel per cooldown window.
+  // -------------------------------------------------------------------------
+  const KEYWORD_RULES = [
+    { label: 'Omni Forma', pattern: /\bomni\s+forma\b/i },
+    { label: 'Warframe', pattern: /\bwarframes?\b/i },
+    { label: 'Forma', pattern: /\bforma\b/i },
+  ];
+  const KEYWORD_COOLDOWN_MS = 30 * 1000;
+  const keywordCooldowns = new Map();
+
+  // TODO: add the real Twitch chat send here. `client.say(channel, text)` is
+  // available in this scope. The keyword label is in `rule.label`.
+  async function sendKeywordReply(channel, tags, message, rule) {
+    // client.say(channel, `...`);
+    client.say(channel, 'ใช้ Alone Coin แลก Forma ได้ที่นี้ https://neon-granita-d423fd.netlify.app/reward/6');
+    // console.log(`[keyword] ${rule.label} detected in ${channel} by ${tags.username}: ${message}`);
+  }
+
+  // Returns true when the message matched a keyword, so the normal
+  // question/answer flow is skipped and the bot does not reply twice.
+  async function handleKeywordMention(channel, tags, message) {
+    const rule = KEYWORD_RULES.find((entry) => entry.pattern.test(message));
+    if (!rule) return false;
+
+    const now = Date.now();
+    if (now - (keywordCooldowns.get(channel) || 0) < KEYWORD_COOLDOWN_MS) {
+      return true;
+    }
+    keywordCooldowns.set(channel, now);
+
+    try {
+      await sendKeywordReply(channel, tags, message, rule);
+    } catch (error) {
+      console.error('Keyword reply failed:', error);
+    }
+    return true;
+  }
+
   client.on('message', (channel, tags, message, self) => {
     // Ignore messages from the bot itself
     if (self) return;
@@ -731,6 +775,8 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
   }
 
   async function handleMessage(channel, tags, message) {
+    if (await handleKeywordMention(channel, tags, message)) return;
+
     const containsEmote = messageContainsEmote(message);
     const replyTargetId = tags['reply-parent-msg-id'] || tags.id;
 
