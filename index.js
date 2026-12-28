@@ -466,7 +466,7 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
   // available in this scope. The keyword label is in `rule.label`.
   async function sendKeywordReply(channel, tags, message, rule) {
     // client.say(channel, `...`);
-    client.say(channel, 'ใช้ Alone Coin แลก Forma ได้ที่นี้ https://neon-granita-d423fd.netlify.app/reward/6');
+    client.say(channel, 'ใช้ Alone Coin แลก Forma ได้ที่นี้ https://rewards.baln99.gg/reward/6');
     // console.log(`[keyword] ${rule.label} detected in ${channel} by ${tags.username}: ${message}`);
   }
 
@@ -1069,7 +1069,7 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
         ));
 
         if (parseFloat(aiResponse) > 0.5) {
-          client.say(channel, 'รับ Alone Coin เพื่อแลกของขวัญได้ที่ https://neon-granita-d423fd.netlify.app/alone-coin');
+          client.say(channel, 'รับ Alone Coin เพื่อแลกของขวัญได้ที่ https://rewards.baln99.gg/alone-coin');
         }
       } else if (process.env.mode === 'ninerouter') {
         const openai = new OpenAI({
@@ -1097,7 +1097,7 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
         }
 
         if (aiResponse.toLowerCase().includes('yes')) {
-          client.say(channel, 'รับ Alone Coin เพื่อแลกของขวัญได้ที่ https://neon-granita-d423fd.netlify.app/alone-coin');
+          client.say(channel, 'รับ Alone Coin เพื่อแลกของขวัญได้ที่ https://rewards.baln99.gg/alone-coin');
         }
       } else {
         const response = await queuedFetch(LLM_ENDPOINT, requestOptions);
@@ -1107,7 +1107,7 @@ const dontshow = ['nightbot', 'streamelements', 'moobot', 'trackerggbot', 'boyal
         aiResponse = res.choices[0].message.content;
 
         if (aiResponse.toLowerCase().includes('yes')) {
-          client.say(channel, 'รับ Alone Coin เพื่อแลกของขวัญได้ที่ https://neon-granita-d423fd.netlify.app/alone-coin');
+          client.say(channel, 'รับ Alone Coin เพื่อแลกของขวัญได้ที่ https://rewards.baln99.gg/alone-coin');
         }
       }
     } catch (error) {
